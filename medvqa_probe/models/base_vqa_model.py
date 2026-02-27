@@ -193,12 +193,12 @@ class HFVLMModel(BaseVQAModel):
             self._hooks.append(handle)
 
     def _register_qwen2_vl_hooks(self, layer_indices: list[int]) -> None:
-        """Qwen2-VL: hook the unified decoder layers directly.
+        """Qwen2-VL: hook the language model's decoder layers.
 
-        Architecture: Qwen2VLForConditionalGeneration.model.layers
+        Architecture: Qwen2VLForConditionalGeneration.model.language_model.layers
         (28 Qwen2VLDecoderLayer modules for the 7B variant).
         """
-        layers = self.model.model.layers
+        layers = self.model.model.language_model.layers
         for idx in layer_indices:
             if idx >= len(layers):
                 logger.warning("Requested layer %d but Qwen2-VL has %d layers; skipping.",
