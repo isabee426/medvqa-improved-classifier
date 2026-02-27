@@ -1,0 +1,18 @@
+# Evaluation config for Stage 1 corruption classifier (Qwen2-VL)
+
+classifier:
+  hidden_dim: 1024
+  num_layers: 3
+  dropout: 0.30
+  activation: gelu
+  num_classes: 1
+
+eval:
+  checkpoint_path: outputs/checkpoints/stage1_qwen/best_model.pt
+  features_dir: outputs/features/vqarad_stage1
+  splits: [test]
+  label_type: corruption
+  output_dir: outputs/eval/stage1_qwen
+  device: cuda
+  batch_size: 128
+  dump_scores: true

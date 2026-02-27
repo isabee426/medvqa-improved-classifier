@@ -1,0 +1,31 @@
+# Training config for Stage 1 corruption classifier (Qwen2-VL features)
+
+extraction:
+  output_dir: outputs/features/vqarad_stage1
+
+classifier:
+  hidden_dim: 1024              # scaled up from 512 for 32,256-dim input
+  num_layers: 3
+  dropout: 0.30
+  activation: gelu
+  num_classes: 1
+
+training:
+  label_type: corruption
+  epochs: 100
+  batch_size: 32
+  lr: 0.0003
+  weight_decay: 0.05
+  scheduler: cosine
+  warmup_steps: 100
+  loss: bce
+  focal_alpha: 0.25
+  focal_gamma: 2.0
+  class_weights: null
+  checkpoint_dir: outputs/checkpoints/stage1_qwen
+  checkpoint_metric: val_auc
+  patience: 15
+  noise_std: 0.02
+  seed: 0
+  num_workers: 0
+  device: cuda
