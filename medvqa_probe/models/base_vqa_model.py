@@ -33,6 +33,8 @@ class ModelOutput:
     vision_mask: torch.Tensor | None = None  # (seq_len,) bool
     question_mask: torch.Tensor | None = None
     answer_mask: torch.Tensor | None = None
+    # Generation-time logit confidence (populated by generate_and_extract).
+    generation_confidence: np.ndarray | None = None  # [mean_conf, min_conf, first_conf, mean_entropy]
 
 
 class BaseVQAModel(abc.ABC):
@@ -225,6 +227,24 @@ class HFVLMModel(BaseVQAModel):
                 hidden_storage[layer_idx] = output.detach()
         return hook_fn
 
+    @staticmethod
+    def _make_accumulating_hook(
+        layer_idx: int,
+        hidden_storage: dict[int, list[torch.Tensor]],
+    ):
+        """Hook that appends hidden states across generation steps.
+
+        During .generate(), the model runs one forward pass per token.
+        This hook accumulates all hidden states so we capture the full
+        sequence including generation-time representations.
+        """
+        def hook_fn(_module: Any, _input: Any, output: Any) -> None:
+            h = output[0].detach() if isinstance(output, tuple) else output.detach()
+            if layer_idx not in hidden_storage:
+                hidden_storage[layer_idx] = []
+            hidden_storage[layer_idx].append(h)
+        return hook_fn
+
     def _get_language_model(self) -> Any:
         model = self.model
         if hasattr(model, "language_model"):
@@ -332,6 +352,193 @@ class HFVLMModel(BaseVQAModel):
         logits = outputs.logits if hasattr(outputs, "logits") else None
 
         return self._build_qwen2_vl_output(inputs, question, answer, logits)
+
+    # ---- Qwen2-VL generate + extract in one pass --------------------------
+
+    @torch.no_grad()
+    def generate_and_extract(
+        self,
+        image: Image.Image,
+        question: str,
+        max_new_tokens: int = 64,
+    ) -> tuple[str, ModelOutput]:
+        """Generate answer AND extract hidden states in a single pass.
+
+        Instead of running .generate() then a separate .forward(), this
+        captures hidden states during generation — the model's real internal
+        state at the moment of decision, not a post-hoc reconstruction.
+
+        Returns (generated_answer, ModelOutput with generation-time activations).
+        """
+        assert self.cfg is not None and self.model is not None
+        assert self._is_qwen2_vl, "generate_and_extract() only supports Qwen2-VL"
+
+        from qwen_vl_utils import process_vision_info
+
+        device = self.cfg.device
+
+        # 1. Remove existing overwriting hooks, register accumulating ones.
+        for h in self._hooks:
+            h.remove()
+        self._hooks.clear()
+
+        gen_activations: dict[int, list[torch.Tensor]] = {}
+        layers = self.model.model.language_model.layers
+        for idx in self.cfg.layers:
+            if idx < len(layers):
+                handle = layers[idx].register_forward_hook(
+                    self._make_accumulating_hook(idx, gen_activations)
+                )
+                self._hooks.append(handle)
+
+        # 2. Build input (user message only, with generation prompt).
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image},
+                    {"type": "text", "text": f"Answer this medical question briefly: {question}"},
+                ],
+            }
+        ]
+        text = self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        image_inputs, video_inputs = process_vision_info(messages)
+        inputs = self.processor(
+            text=[text], images=image_inputs, videos=video_inputs,
+            padding=True, return_tensors="pt",
+        ).to(device)
+
+        prefill_len = inputs["input_ids"].shape[1]
+
+        # 3. Generate (hooks accumulate hidden states at each step).
+        generated_ids = self.model.generate(
+            **inputs, max_new_tokens=max_new_tokens, do_sample=False,
+            return_dict_in_generate=True, output_scores=True,
+        )
+
+        # 4. Decode answer.
+        gen_ids_trimmed = generated_ids.sequences[0][prefill_len:]
+        answer = self.processor.tokenizer.decode(
+            gen_ids_trimmed, skip_special_tokens=True
+        ).strip()
+
+        # 4b. Compute per-token logit confidence.
+        generation_confidence = self._compute_generation_confidence(
+            generated_ids.scores, gen_ids_trimmed,
+        )
+
+        # 5. Concatenate accumulated hidden states per layer.
+        activations: dict[int, torch.Tensor] = {}
+        for layer_idx, states_list in gen_activations.items():
+            activations[layer_idx] = torch.cat(states_list, dim=1)  # [1, total_seq, hidden]
+
+        # 6. Build masks from token IDs.
+        prefill_ids = inputs["input_ids"][0]  # [prefill_len]
+        total_len = activations[self.cfg.layers[0]].shape[1] if activations else prefill_len
+
+        vision_mask, question_mask, answer_mask = self._build_generation_masks(
+            prefill_ids, prefill_len, total_len, device,
+        )
+
+        # 7. Restore original (overwriting) hooks for normal forward() usage.
+        for h in self._hooks:
+            h.remove()
+        self._hooks.clear()
+        self._text_activations.clear()
+        self._text_attentions.clear()
+        self._register_qwen2_vl_hooks(self.cfg.layers)
+
+        return answer, ModelOutput(
+            logits=None,
+            activations=activations,
+            attentions={},
+            vision_mask=vision_mask,
+            question_mask=question_mask,
+            answer_mask=answer_mask,
+            generation_confidence=generation_confidence,
+        )
+
+    def _build_generation_masks(
+        self,
+        prefill_ids: torch.Tensor,
+        prefill_len: int,
+        total_len: int,
+        device: str,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build vision/question/answer masks for generation-time activations.
+
+        - Vision: tokens between <|vision_start|> and <|vision_end|> in prefill
+        - Question: prefill tokens after vision_end (up to end of prefill)
+        - Answer: ALL tokens after prefill (= generated tokens)
+        """
+        tokenizer = self.processor.tokenizer
+        vision_start_id = tokenizer.convert_tokens_to_ids("<|vision_start|>")
+        vision_end_id = tokenizer.convert_tokens_to_ids("<|vision_end|>")
+
+        ids_list = prefill_ids.tolist()
+
+        vision_mask = torch.zeros(total_len, dtype=torch.bool, device=device)
+        question_mask = torch.zeros(total_len, dtype=torch.bool, device=device)
+        answer_mask = torch.zeros(total_len, dtype=torch.bool, device=device)
+
+        # Find vision boundaries in prefill.
+        vision_start_pos = None
+        vision_end_pos = None
+        for i, tid in enumerate(ids_list):
+            if tid == vision_start_id and vision_start_pos is None:
+                vision_start_pos = i
+            if tid == vision_end_id:
+                vision_end_pos = i
+
+        if vision_start_pos is not None and vision_end_pos is not None:
+            vision_mask[vision_start_pos + 1: vision_end_pos] = True
+
+        # Question: prefill tokens after vision_end.
+        q_start = (vision_end_pos + 1) if vision_end_pos is not None else 0
+        question_mask[q_start: prefill_len] = True
+
+        # Answer: everything after prefill = generated tokens.
+        answer_mask[prefill_len:] = True
+
+        return vision_mask, question_mask, answer_mask
+
+    @staticmethod
+    def _compute_generation_confidence(
+        scores: tuple[torch.Tensor, ...],
+        generated_token_ids: torch.Tensor,
+    ) -> np.ndarray:
+        """Compute logit confidence stats from generation scores.
+
+        Returns [mean_conf, min_conf, first_conf, mean_entropy] — 4 features
+        that capture how confident the model was during generation.
+        """
+        if not scores:
+            return np.zeros(4, dtype=np.float32)
+
+        confidences = []
+        entropies = []
+        for step_idx, step_logits in enumerate(scores):
+            probs = torch.softmax(step_logits[0].float(), dim=-1)
+            # Confidence = probability of the chosen token.
+            if step_idx < len(generated_token_ids):
+                chosen_id = generated_token_ids[step_idx].item()
+                confidences.append(probs[chosen_id].item())
+            # Entropy of the distribution (high = uncertain).
+            log_probs = torch.log(probs + 1e-10)
+            entropy = -(probs * log_probs).sum().item()
+            entropies.append(entropy)
+
+        if not confidences:
+            return np.zeros(4, dtype=np.float32)
+
+        return np.array([
+            np.mean(confidences),    # mean confidence across all tokens
+            np.min(confidences),     # min confidence (weakest link)
+            confidences[0],          # first token confidence (yes/no decision)
+            np.mean(entropies),      # mean entropy (overall uncertainty)
+        ], dtype=np.float32)
 
     # ---- Qwen2-VL output (token segmentation) ----------------------------
 
