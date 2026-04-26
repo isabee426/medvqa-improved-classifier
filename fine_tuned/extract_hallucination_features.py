@@ -49,8 +49,21 @@ def _load_examples(cfg: FullConfig) -> list[tuple[Example, int]]:
     elif dataset in ("cxr-vishal", "cxr_vishal"):
         from fine_tuned.data.cxr_vishal_loader import load_cxr_vishal
         return load_cxr_vishal(cfg.data, image_cache_dir=image_cache)
+    elif dataset in ("real-outputs", "real_outputs"):
+        from fine_tuned.data.real_output_loader import load_real_outputs
+        inference_cache = str(Path(cfg.extraction.output_dir) / "inference_cache")
+        # Pass full extraction config so the loader does single-pass
+        # generate+extract and saves features directly to FeatureStore.
+        return load_real_outputs(
+            cfg.data,
+            image_cache_dir=image_cache,
+            inference_cache_dir=inference_cache,
+            device=cfg.extraction.device,
+            dtype=cfg.extraction.dtype,
+            extraction_cfg=cfg.extraction,
+        )
     else:
-        logger.error("Unknown dataset: %s (expected halt-medvqa or cxr-vishal)", dataset)
+        logger.error("Unknown dataset: %s (expected halt-medvqa, cxr-vishal, or real-outputs)", dataset)
         sys.exit(1)
 
 
@@ -70,11 +83,17 @@ def run(cfg: FullConfig) -> None:
     logger.info("Total examples: %d (faithful=%d, hallucinated=%d)",
                 len(pairs), label_counts.get(0, 0), label_counts.get(1, 0))
 
-    # Load BLIP backbone.
-    model = HFVLMModel()
-    model.load(ext)
+    # For real-outputs, features are already extracted during inference
+    # (single-pass generate+extract). Skip the re-extraction loop.
+    all_already_done = all(store.already_processed(ex.id) for ex, _ in pairs)
+    if all_already_done and len(pairs) > 0:
+        logger.info("All %d examples already have features — skipping model load and extraction.", len(pairs))
+    else:
+        # Load BLIP backbone.
+        model = HFVLMModel()
+        model.load(ext)
 
-    # Extract features.
+    # Extract features (skips already-processed).
     skipped = 0
     for i, (example, label) in enumerate(tqdm(pairs, desc="Extracting hallucination features")):
         if store.already_processed(example.id):

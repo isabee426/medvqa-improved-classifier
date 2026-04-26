@@ -1,0 +1,20 @@
+# Zero-shot: Evaluate VQA-RAD-trained probe on PathVQA features
+# Tests whether the probe generalizes across medical VQA datasets.
+
+classifier:
+  hidden_dim: 1024
+  num_layers: 3
+  dropout: 0.30
+  activation: gelu
+  num_classes: 1
+
+eval:
+  checkpoint_path: outputs/checkpoints/stage3_real_qwen/best_model.pt
+  features_dirs:
+    - outputs/features/zeroshot_pathvqa
+  label_type: hallucination
+  splits: [test]
+  output_dir: outputs/eval/zeroshot_pathvqa
+  device: cuda
+  batch_size: 128
+  dump_scores: true

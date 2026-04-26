@@ -1,0 +1,22 @@
+# Stage 3: Extract features from Qwen2-VL's real outputs on VQA-RAD
+#
+# Runs Qwen2-VL inference on VQA-RAD (train+test), scores with token recall,
+# then extracts hidden-state features from (image, question, model_answer) triples.
+
+data:
+  dataset_name: real-outputs
+  hf_dataset_id: "flaviagiammarino/vqa-rad"
+  splits: [train, test]
+  max_examples_per_split: null
+  label_type: hallucination
+
+extraction:
+  model_name_or_path: Qwen/Qwen2-VL-7B-Instruct
+  output_dir: outputs/features/stage3_real_outputs
+  layers: [7, 14, 21]
+  segments: [vision, question, answer]
+  pooling: mean
+  device: cuda
+  dtype: bfloat16
+  batch_size: 1
+  save_every_n: 50

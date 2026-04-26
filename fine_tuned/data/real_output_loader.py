@@ -263,8 +263,11 @@ def load_real_outputs(
 def _results_to_examples(results: list[dict]) -> list[tuple[Example, int]]:
     """Convert inference results to (Example, label) pairs."""
     pairs = []
-    for i, res in enumerate(results):
+    split_counters: dict[str, int] = {}
+    for res in results:
         split = res.get("split", "train")
+        i = split_counters.get(split, 0)
+        split_counters[split] = i + 1
         ex = Example(
             id=_stable_id("real-output", split, i),
             image_path=res["image_path"],

@@ -3,8 +3,10 @@
 Pipeline:
   1. Load VQA-RAD questions NOT used in training (HuggingFace test split).
   2. Run Qwen2-VL .generate() to get the model's actual answer for each question.
-  3. Score each answer vs gold using normalized exact-match + token F1:
-       label=0 (correct)       if exact_match OR token_f1 >= threshold
+  3. Score each answer vs gold using standard VQA-RAD metrics:
+       - Closed-ended (yes/no): exact match accuracy
+       - Open-ended: token recall (proportion of gold tokens in prediction)
+       label=0 (correct)       if exact_match OR token_recall >= threshold
        label=1 (hallucinated)  otherwise
   4. Extract hidden states from those same (image, question, qwen_answer) triples.
   5. Apply the Stage-2 probe → report AUC.
@@ -35,11 +37,11 @@ logger = setup_logging(name=__name__)
 
 MODEL_ID = "Qwen/Qwen2-VL-7B-Instruct"       # both inference and feature extraction
 LAYERS = [7, 14, 21]
-TOKEN_F1_THRESHOLD = 0.5  # token-level F1 threshold for "correct"
+TOKEN_RECALL_THRESHOLD = 0.5  # token recall threshold for "correct" (open-ended)
 
 
 # ---------------------------------------------------------------------------
-# Text-based answer scoring (normalized exact-match + token F1)
+# Text-based answer scoring (standard VQA-RAD: accuracy + token recall)
 # ---------------------------------------------------------------------------
 
 def _normalize_answer(text: str) -> str:
@@ -54,32 +56,46 @@ def _normalize_answer(text: str) -> str:
     return text
 
 
-def _token_f1(pred: str, gold: str) -> float:
-    """Compute token-level F1 between predicted and gold answers."""
+def _is_closed_ended(gold: str) -> bool:
+    """Check if question has a closed-ended (yes/no) answer."""
+    return _normalize_answer(gold) in ("yes", "no")
+
+
+def _token_recall(pred: str, gold: str) -> float:
+    """Token-level recall: proportion of gold tokens present in prediction.
+
+    This is the standard VQA-RAD metric for open-ended questions
+    (see LLaVA-Med, R-LLaVA, etc.).
+    """
     pred_tokens = _normalize_answer(pred).split()
     gold_tokens = _normalize_answer(gold).split()
-    if not pred_tokens or not gold_tokens:
-        return float(pred_tokens == gold_tokens)
-    common = set(pred_tokens) & set(gold_tokens)
-    if not common:
-        return 0.0
-    precision = len(common) / len(pred_tokens)
-    recall = len(common) / len(gold_tokens)
-    return 2 * precision * recall / (precision + recall)
+    if not gold_tokens:
+        return float(not pred_tokens)
+    hits = sum(1 for t in gold_tokens if t in pred_tokens)
+    return hits / len(gold_tokens)
 
 
 def _score_answer(pred: str, gold: str) -> tuple[bool, float]:
-    """Score predicted answer against gold.
+    """Score predicted answer against gold using standard VQA-RAD metrics.
 
-    Returns (is_correct, token_f1).
-    is_correct = True if normalized exact match OR token_f1 >= threshold.
+    - Closed-ended (yes/no): exact match accuracy
+    - Open-ended: token recall >= threshold
+
+    Returns (is_correct, token_recall).
     """
     norm_pred = _normalize_answer(pred)
     norm_gold = _normalize_answer(gold)
-    exact = (norm_pred == norm_gold)
-    f1 = _token_f1(pred, gold)
-    is_correct = exact or (f1 >= TOKEN_F1_THRESHOLD)
-    return is_correct, f1
+
+    if _is_closed_ended(gold):
+        # Closed-ended: check if prediction contains the correct yes/no
+        is_correct = (norm_gold in norm_pred.split()) or (norm_pred == norm_gold)
+        recall = 1.0 if is_correct else 0.0
+    else:
+        # Open-ended: token recall (standard VQA-RAD metric)
+        recall = _token_recall(pred, gold)
+        is_correct = recall >= TOKEN_RECALL_THRESHOLD
+
+    return is_correct, recall
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +176,7 @@ def _run_qwen_inference(
                 generated_ids_trimmed, skip_special_tokens=True
             )[0].strip()
 
-            is_correct, f1 = _score_answer(qwen_answer, gold)
+            is_correct, recall = _score_answer(qwen_answer, gold)
             label = 0 if is_correct else 1
 
             results.append({
@@ -168,17 +184,17 @@ def _run_qwen_inference(
                 "question": question,
                 "gold_answer": gold,
                 "blip_answer": qwen_answer,  # keep key name for compat
-                "token_f1": round(f1, 4),
+                "token_recall": round(recall, 4),
                 "label": label,
             })
 
             if (i + 1) % 50 == 0:
                 n_correct = sum(1 for r in results if r["label"] == 0)
                 logger.info(
-                    "Processed %d / %d  |  Qwen2-VL accuracy: %.1f%%  |  avg token F1: %.3f",
+                    "Processed %d / %d  |  Qwen2-VL accuracy: %.1f%%  |  avg token recall: %.3f",
                     i + 1, len(records),
                     100 * n_correct / len(results),
-                    sum(r["token_f1"] for r in results) / len(results),
+                    sum(r["token_recall"] for r in results) / len(results),
                 )
 
         except Exception as e:
@@ -333,13 +349,13 @@ def _eval_probe(
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    global TOKEN_F1_THRESHOLD
+    global TOKEN_RECALL_THRESHOLD
 
     parser = argparse.ArgumentParser(description="Eval probe on Qwen2-VL's real outputs")
     parser.add_argument("--checkpoint", required=True, help="Stage-2 checkpoint .pt")
     parser.add_argument("--output", default="outputs/eval/qwen_inference")
-    parser.add_argument("--f1_threshold", type=float, default=TOKEN_F1_THRESHOLD,
-                        help="Token F1 threshold for labeling correct (default: 0.5)")
+    parser.add_argument("--recall_threshold", type=float, default=TOKEN_RECALL_THRESHOLD,
+                        help="Token recall threshold for labeling correct (default: 0.5)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--dtype", default="bfloat16", choices=["float16", "bfloat16", "float32"])
     parser.add_argument("--max_questions", type=int, default=None,
@@ -355,7 +371,7 @@ def main() -> None:
     image_cache_dir = output_dir / "image_cache"
     inference_cache = output_dir / "inference_results.json"
 
-    TOKEN_F1_THRESHOLD = args.f1_threshold
+    TOKEN_RECALL_THRESHOLD = args.recall_threshold
 
     # Step 1: Qwen2-VL inference + text-based scoring.
     if args.skip_inference:

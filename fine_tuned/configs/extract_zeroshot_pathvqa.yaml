@@ -1,0 +1,20 @@
+# Zero-shot: Extract features from Qwen2-VL on PathVQA (test only)
+# Probe trained on VQA-RAD will be evaluated on these features.
+
+data:
+  dataset_name: real-outputs
+  hf_dataset_id: "flaviagiammarino/path-vqa"
+  splits: [test]
+  max_examples_per_split: 1000
+  label_type: hallucination
+
+extraction:
+  model_name_or_path: Qwen/Qwen2-VL-7B-Instruct
+  output_dir: outputs/features/zeroshot_pathvqa
+  layers: [7, 14, 21]
+  segments: [vision, question, answer]
+  pooling: mean
+  device: cuda
+  dtype: bfloat16
+  batch_size: 1
+  save_every_n: 50
